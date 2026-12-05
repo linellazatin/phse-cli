@@ -34,7 +34,8 @@ def _build_input(ohlcv: list[OHLCV]) -> _IndicatorInput:
     )
 
 
-def compute_indicators(ohlcv: list[OHLCV], symbol: str = "") -> IndicatorResult:
+def compute_indicators(ohlcv: list[OHLCV], symbol: str = "", *,
+                       volume_known: bool = True) -> IndicatorResult:
     """Compute all technical indicators for OHLCV data.
 
     Requires at least 20 bars for meaningful results.
@@ -42,7 +43,7 @@ def compute_indicators(ohlcv: list[OHLCV], symbol: str = "") -> IndicatorResult:
     if len(ohlcv) < 20:
         result = IndicatorResult(symbol=symbol)
         # VWAP can still be computed with minimal data
-        if len(ohlcv) >= 1:
+        if ohlcv and volume_known:
             df = pd.DataFrame([{"close": o.close, "high": o.high, "low": o.low, "volume": o.volume}
                                for o in ohlcv])
             typical_price = (df["high"] + df["low"] + df["close"]) / 3
@@ -99,9 +100,11 @@ def compute_indicators(ohlcv: list[OHLCV], symbol: str = "") -> IndicatorResult:
         if pd.notna(val):
             result.atr_14 = float(val)
 
-    # ── VWAP (approximation for daily data) ───────────────────────────
-    if len(inp.close) >= 1:
+    # ── Period-weighted typical price (not intraday VWAP) ─────────────
+    if volume_known:
         typical_price = (inp.high + inp.low + inp.close) / 3
-        result.vwap = float((typical_price * inp.volume).cumsum().iloc[-1] / inp.volume.cumsum().iloc[-1])
+        total_volume = inp.volume.sum()
+        if total_volume > 0:
+            result.vwap = float((typical_price * inp.volume).sum() / total_volume)
 
     return result

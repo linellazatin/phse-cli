@@ -25,6 +25,17 @@ class IndicatorResult:
     atr_14: float | None = None
     vwap: float | None = None
 
+    def missing_indicators(self) -> tuple[str, ...]:
+        """Name unavailable readings without treating zero as missing."""
+        return tuple(label for label, value in (
+            ("SMA 7", self.sma_7), ("SMA 20", self.sma_20),
+            ("SMA 50", self.sma_50), ("SMA 200", self.sma_200),
+            ("EMA 12", self.ema_12), ("EMA 26", self.ema_26),
+            ("RSI 14", self.rsi_14), ("MACD", self.macd_signal),
+            ("Bollinger bands", self.bb_middle), ("ATR 14", self.atr_14),
+            ("period-weighted price", self.vwap),
+        ) if value is None)
+
 
 @dataclass
 class Signal:
@@ -41,8 +52,19 @@ class AnalysisResult:
     symbol: str
     indicators: IndicatorResult
     signals: list[Signal] = field(default_factory=list)
-    composite_signal: str = "NEUTRAL"  # BUY, HOLD, SELL
-    composite_confidence: float = 0.0  # 0.0 to 1.0
+    composite_signal: str = "INSUFFICIENT DATA"  # also BUY, HOLD, SELL
+    composite_confidence: float = 0.0  # Legacy heuristic for Python callers; not probability.
     composite_score: float = 0.0  # -1.0 (strong sell) to +1.0 (strong buy)
     support_level: float | None = None
     resistance_level: float | None = None
+    signal_coverage: tuple[str, ...] = ()
+
+    def score_label(self) -> str:
+        if self.composite_signal == "INSUFFICIENT DATA":
+            return "Heuristic score: N/A (not a probability; needs at least two rule families)"
+        return f"Heuristic score: {self.composite_score:+.3f} (not a probability)"
+
+    def coverage_summary(self) -> str:
+        families = ", ".join(self.signal_coverage) or "none"
+        missing = ", ".join(self.indicators.missing_indicators()) or "none"
+        return f"Available scoring rules: {families}. Unavailable indicators: {missing}."
