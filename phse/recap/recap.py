@@ -9,6 +9,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ..config import get_settings
+from ..render import safe_text
 
 console = Console()
 
@@ -50,7 +51,7 @@ def market_recap() -> None:
     for g in gainers:
         c = _change_color(g["percent_change"])
         table.add_row(
-            g["symbol"],
+            safe_text(g["symbol"]),
             f"{g['price']:.2f}" if g["price"] else "—",
             f"[{c}]{g['percent_change']:+.2f}%[/]" if g["percent_change"] else "—",
         )
@@ -64,7 +65,7 @@ def market_recap() -> None:
     for loser in losers:
         c = _change_color(loser["percent_change"])
         table.add_row(
-            loser["symbol"],
+            safe_text(loser["symbol"]),
             f"{loser['price']:.2f}" if loser["price"] else "—",
             f"[{c}]{loser['percent_change']:+.2f}%[/]" if loser["percent_change"] else "—",
         )
@@ -82,7 +83,7 @@ def market_recap() -> None:
         pct = float(v.get("PercentChange", 0) or 0)
         c = _change_color(pct)
         table.add_row(
-            v.get("StockSymbol", ""),
+            safe_text(v.get("StockSymbol", "")),
             f"{vol:,}" if vol else "—",
             f"{price:.2f}" if price else "—",
             f"[{c}]{pct:+.2f}%[/]" if pct else "—",
@@ -104,7 +105,7 @@ def market_recap() -> None:
         pct = float(m.get("PercentChange", 0) or 0)
         c = _change_color(pct)
         table.add_row(
-            m.get("StockSymbol", ""),
+            safe_text(m.get("StockSymbol", "")),
             f"{price:.2f}" if price else "—",
             f"{vol:,}" if vol else "—",
             f"₱{val:,.0f}" if val else "—",

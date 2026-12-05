@@ -73,6 +73,32 @@ class OHLCV(BaseModel):
     volume: int
 
 
+class HistoryResult(BaseModel):
+    """Daily history and its provenance; a successful fetch does not prove coverage."""
+
+    bars: list[OHLCV]
+    requested_start: date
+    requested_end: date
+    source: str = "PSE Edge"
+    fetched_at: datetime | None = None
+    cache_status: str = "unavailable"  # live, cached, stale, unavailable
+    coverage: str = "unverified"
+    adjustment: str = "unknown"
+    volume_unit: str = "unknown"
+
+    def summary(self) -> str:
+        """Describe the observed range, fetch status and source limitations."""
+        actual = f"{self.bars[0].date} to {self.bars[-1].date}" if self.bars else "none"
+        fetched = f"; fetched {self.fetched_at.isoformat(timespec='minutes')}" if self.fetched_at else ""
+        return (
+            f"{self.source} · {self.cache_status}{fetched}\n"
+            f"Requested {self.requested_start} to {self.requested_end} (prior Manila dates only); "
+            f"observed {actual} ({len(self.bars)} bars).\n"
+            f"Session coverage: {self.coverage}; price adjustment: {self.adjustment}; "
+            f"volume units: {self.volume_unit}."
+        )
+
+
 # ── Scanner Results ──────────────────────────────────────────────────────
 
 class ScanResult(BaseModel):

@@ -8,6 +8,7 @@ from rich.table import Table
 
 from ..config import get_settings
 from ..data.pse_edge import PseEdgeClient
+from ..render import safe_text
 
 console = Console()
 
@@ -31,8 +32,8 @@ def company_fundamentals(symbol: str) -> None:
     # Print fundamentals
     console.print()
     console.print(Panel(
-        f"[bold]{quote.company_name}[/bold]\n"
-        f"[dim]Symbol: {quote.symbol} | Sector: {company.sector} | Subsector: {company.subsector}[/dim]",
+        f"[bold]{safe_text(quote.company_name)}[/bold]\n"
+        f"[dim]Symbol: {safe_text(quote.symbol)} | Sector: {safe_text(company.sector)} | Subsector: {safe_text(company.subsector)}[/dim]",
         title=f"[bold]Fundamentals: {symbol}[/bold]",
         border_style="blue",
     ))

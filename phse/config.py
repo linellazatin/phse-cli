@@ -2,8 +2,9 @@
 
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class Settings(BaseModel, frozen=True):
@@ -22,22 +23,26 @@ class Settings(BaseModel, frozen=True):
     cache_ttl_seconds: int = 3600  # 1 hour for live data
     cache_ttl_eod_seconds: int = 86400  # 24 hours for EOD data
 
-    # Watchlist
-    watchlist_path: Path = Path.home() / ".phse-cli" / "watchlist.json"
-
     # Market hours (Asia/Manila)
     market_open_hour: int = 9
     market_open_minute: int = 30
     market_close_hour: int = 15
     market_close_minute: int = 0
 
+    @field_validator("pse_base_url")
+    @classmethod
+    def _validate_pse_base_url(cls, value: str) -> str:
+        """Require HTTPS for the PSE endpoint; loopback HTTP is allowed for local dev."""
+        parsed = urlparse(value)
+        if parsed.scheme == "https" and parsed.hostname:
+            return value
+        if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            return value
+        raise ValueError("pse_base_url must use https (http only for loopback hosts)")
+
     @property
     def db_path(self) -> Path:
         return self.cache_dir / "phse.db"
-
-    @property
-    def company_cache_path(self) -> Path:
-        return self.cache_dir / "companies.json"
 
 
 def get_settings() -> Settings:

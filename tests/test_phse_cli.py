@@ -1,15 +1,22 @@
 """Tests for Philippine Securities Engine (phse) CLI core functionality."""
 
+import importlib
+import tomllib
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from bs4 import BeautifulSoup
+from pydantic import ValidationError
+from typer.testing import CliRunner
 
-from phse.config import get_settings
+from phse.bootstrap import app as bootstrap_app
+from phse.config import Settings, get_settings
 from phse.data.frames_pse import FramesPseClient
 from phse.data.models import OHLCV, Company, Quote
 from phse.data.pse_edge import PseEdgeClient
 from phse.data.unified import UnifiedPseClient
+from phse.render import safe_text, strip_ansi
 
 
 class TestSettings:
@@ -247,3 +254,72 @@ class TestUnifiedPseClient:
         assert all(h.low > 0 for h in history)
         assert all(h.close > 0 for h in history)
         assert all(h.volume >= 0 for h in history)
+
+
+class TestBaseUrlValidation:
+    """The PSE endpoint must be HTTPS; only loopback HTTP is allowed."""
+
+    def test_https_accepted(self):
+        settings = Settings(pse_base_url="https://edge.pse.com.ph")
+        assert settings.pse_base_url == "https://edge.pse.com.ph"
+
+    def test_http_loopback_accepted(self):
+        settings = Settings(pse_base_url="http://localhost:8000")
+        assert settings.pse_base_url == "http://localhost:8000"
+
+    def test_http_remote_rejected(self):
+        with pytest.raises(ValidationError):
+            Settings(pse_base_url="http://edge.pse.com.ph")
+
+    def test_missing_scheme_rejected(self):
+        with pytest.raises(ValidationError):
+            Settings(pse_base_url="edge.pse.com.ph")
+
+
+class TestRenderSanitization:
+    """Remote strings must not inject terminal control codes or rich markup."""
+
+    def test_strip_ansi_csi(self):
+        assert strip_ansi("a\x1b[31mb\x1b[0mc") == "abc"
+
+    def test_strip_ansi_osc8_hyperlink(self):
+        assert strip_ansi("x\x1b]8;;http://evil.example\x07link\x1b]8;;\x07y") == "xlinky"
+
+    def test_safe_text_escapes_markup(self):
+        assert safe_text("[bold]hi[/bold]") == "\\[bold]hi\\[/bold]"
+
+    def test_safe_text_strips_ansi_and_escapes(self):
+        assert safe_text("\x1b[31m[red]\x1b[0m") == "\\[red]"
+
+
+class TestConsoleScriptTargets:
+    """Console scripts must resolve inside the packaged 'phse' package.
+
+    Regression guard: phse-bootstrap once targeted scripts.bootstrap_data,
+    which the wheel does not package (hatchling ships only phse/).
+    """
+
+    def test_declared_scripts_resolve_and_are_packaged(self):
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        with open(pyproject, "rb") as f:
+            scripts = tomllib.load(f)["project"]["scripts"]
+        assert scripts
+        for name, target in scripts.items():
+            module_path, _, attr = target.partition(":")
+            assert module_path.startswith("phse."), (
+                f"{name} target {target} is outside the packaged phse package"
+            )
+            module = importlib.import_module(module_path)
+            assert callable(getattr(module, attr, None)), (
+                f"{name} target {target} is not callable"
+            )
+
+    def test_bootstrap_cli_surface(self):
+        result = CliRunner().invoke(bootstrap_app, ["--help"])
+        assert result.exit_code == 0
+        # Rich help may render option names with inline ANSI codes (seen on
+        # CI with typer 0.29 / rich 15), splitting literals like "--all";
+        # compare against the stripped text.
+        plain = strip_ansi(result.output)
+        assert "--all" in plain
+        assert "--period" in plain
