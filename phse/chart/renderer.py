@@ -44,6 +44,8 @@ def render_chart(
     ohlcv: list[OHLCV],
     indicators: object | None = None,
     title: str = "",
+    *,
+    show_volume: bool = True,
 ) -> Chart:
     """Render an interactive candlestick chart with optional indicator overlays.
 
@@ -71,7 +73,10 @@ def render_chart(
     chart = Chart(title=chart_title, width=1200, height=700)
 
     # Use set() so the pandas 3.x datetime fix is applied
-    chart.set(df[["time", "open", "high", "low", "close", "volume"]])
+    columns = ["time", "open", "high", "low", "close"]
+    if show_volume:
+        columns.append("volume")
+    chart.set(df[columns])
 
     # Add indicator overlays if provided
     if indicators is not None:

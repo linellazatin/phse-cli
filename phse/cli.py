@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
 import typer
 from rich.console import Console
@@ -10,9 +10,10 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import __version__
 from .analysis import backtest_sma_crossover, compute_indicators, generate_signals
+from .analysis.backtest import validate_backtest_parameters
 from .analysis.models import AnalysisResult
-from .chart.renderer import render_chart
 from .config import get_settings
 from .data.models import OHLCV, Quote, ScanResult
 from .data.pse_edge import PseEdgeClient
@@ -75,7 +76,7 @@ def quote(symbol: str, latest: bool = typer.Option(False, "--latest", "-l",
 def history(symbol: str, period: str = typer.Option("1m", "--period", "-p",
             help="Time period: 1m, 3m, 6m, 1y"),
             latest: bool = typer.Option(False, "--latest", "-l",
-            help="Force fetch latest data (skip cache)"),
+            help="Fetch from PSE Edge without cached or stale fallback"),
 ):
     """Show historical price data for a PSE stock."""
     client = PseEdgeClient(settings)
@@ -88,16 +89,17 @@ def history(symbol: str, period: str = typer.Option("1m", "--period", "-p",
 
     # Fetch history
     try:
-        ohlcv = client.get_price_history(company.cmpy_id, symbol, period, force=latest)
+        series = client.get_history(company.cmpy_id, symbol, period, force=latest)
     except Exception as e:
         console.print(f"[bold red]Error fetching history:[/bold red] {e}")
         raise typer.Exit(code=1)
 
-    if not ohlcv:
+    console.print(series.summary(), markup=False)
+    if not series.bars:
         console.print(f"[yellow]No historical data available for '{symbol}' in this period.[/yellow]")
         return
 
-    _print_history(ohlcv)
+    _print_history(series.bars)
 
 
 # ── list command ────────────────────────────────────────────────────────
@@ -344,23 +346,28 @@ def analyze(symbol: str, period: str = typer.Option("1y", "--period", "-p",
 
     # Fetch history
     try:
-        ohlcv = client.get_price_history(company.cmpy_id, symbol, period)
+        series = client.get_history(company.cmpy_id, symbol, period)
     except Exception as e:
         console.print(f"[bold red]Error fetching history:[/bold red] {e}")
         raise typer.Exit(code=1)
 
+    console.print(series.summary(), markup=False)
+    if series.cache_status == "stale":
+        console.print("[yellow]Stale history: directional signals suppressed.[/yellow]")
+        return
+    ohlcv = series.bars
     if len(ohlcv) < 20:
-        console.print(f"[yellow]Need at least 20 bars for analysis. Got {len(ohlcv)}.[/yellow]")
+        console.print(f"[yellow]Insufficient data: need at least 20 bars; got {len(ohlcv)}.[/yellow]")
         return
 
-    # Compute indicators
-    indicators = compute_indicators(ohlcv, symbol)
+    # Compute indicators; history volume units are unverified, so skip volume-weighted ones
+    indicators = compute_indicators(ohlcv, symbol, volume_known=False)
     current_price = ohlcv[-1].close
 
     # Generate signals
     analysis = generate_signals(indicators, current_price)
 
-    # Compute support/resistance from recent data
+    # Retain legacy result field names for the observed 20-bar extrema.
     window = min(20, len(ohlcv))
     recent = ohlcv[-window:]
     support = min(o.low for o in recent)
@@ -559,21 +566,28 @@ def chart(symbol: str, period: str = typer.Option("1y", "--period", "-p",
 
     # Fetch history
     try:
-        ohlcv = client.get_price_history(company.cmpy_id, symbol, period)
+        series = client.get_history(company.cmpy_id, symbol, period)
     except Exception as e:
         console.print(f"[bold red]Error fetching history:[/bold red] {e}")
         raise typer.Exit(code=1)
 
+    console.print(series.summary(), markup=False)
+    ohlcv = series.bars
     if len(ohlcv) < 20:
         console.print(f"[yellow]Need at least 20 bars for chart. Got {len(ohlcv)}.[/yellow]")
         return
 
     # Compute indicators for overlays
-    indicators_data = compute_indicators(ohlcv, symbol) if indicators else None
+    indicators_data = compute_indicators(ohlcv, symbol, volume_known=False) if indicators else None
 
     # Render chart
     try:
-        chart = render_chart(symbol, ohlcv, indicators_data)
+        from .chart.renderer import render_chart
+
+        # Volume units are unverified for history, so the chart omits volume
+        chart = render_chart(symbol, ohlcv, indicators_data,
+                             title=f"{symbol} through {ohlcv[-1].date} ({series.cache_status})",
+                             show_volume=False)
         console.print(f"[dim]Opening chart for {symbol}...[/dim]")
         chart.show(block=block)
     except Exception as e:
@@ -591,8 +605,14 @@ def backtest(symbol: str, period: str = typer.Option("1y", "--period", "-p",
             help="Short SMA period"),
             long: int = typer.Option(20, "--long", "-l",
             help="Long SMA period"),
+            fee_rate: float = typer.Option(0.0, "--fee-rate", help="Proportional fee per fill (e.g. 0.001 = 0.1%)"),
+            slippage_rate: float = typer.Option(0.0, "--slippage-rate", help="Proportional slippage per fill"),
 ):
-    """Backtest a simple SMA crossover strategy."""
+    """Backtest SMA crossovers with next-observed-open fills (not the composite signal)."""
+    try:
+        validate_backtest_parameters(short, long, fee_rate, slippage_rate)
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
     client = PseEdgeClient(settings)
 
     # Resolve symbol
@@ -603,27 +623,44 @@ def backtest(symbol: str, period: str = typer.Option("1y", "--period", "-p",
 
     # Fetch history
     try:
-        ohlcv = client.get_price_history(company.cmpy_id, symbol, period)
+        series = client.get_history(company.cmpy_id, symbol, period)
     except Exception as e:
         console.print(f"[bold red]Error fetching history:[/bold red] {e}")
         raise typer.Exit(code=1)
 
-    if len(ohlcv) < long + 10:
-        console.print(f"[yellow]Need at least {long + 10} bars. Got {len(ohlcv)}.[/yellow]")
-        return
-
+    console.print(series.summary(), markup=False)
+    ohlcv = series.bars
     # Run backtest
-    result = backtest_sma_crossover(ohlcv, symbol, short, long)
+    try:
+        result = backtest_sma_crossover(ohlcv, symbol, short, long,
+                                        fee_rate=fee_rate, slippage_rate=slippage_rate)
+    except ValueError as e:
+        console.print(f"[bold red]Error: {e}[/bold red]")
+        raise typer.Exit(code=1)
 
+    if not result.equity_curve:
+        console.print(f"[yellow]Insufficient data: need at least {long + 10} bars; got {len(ohlcv)}.[/yellow]")
+        return
+    win_rate = f"{result.win_rate:.0f}%" if result.win_rate is not None else "N/A"
+    sharpe = f"{result.sharpe_ratio:.2f}" if result.sharpe_ratio is not None else "N/A"
+    benchmark = f"{result.benchmark_return_pct:+.2f}%" if result.benchmark_return_pct is not None else "N/A"
     # Print results
     console.print()
     console.print(Panel(
         f"[bold]{result.strategy}[/bold] on {result.symbol}\n\n"
-        f"[dim]Period:[/dim]  {result.period_days} trading days\n"
-        f"[dim]Total Return:[/dim]  {result.total_return_pct:+.2f}%\n"
-        f"[dim]Win Rate:[/dim]  {result.win_rate:.0f}% ({result.buy_count} buys, {result.sell_count} sells)\n"
+        f"[dim]Evaluation window:[/dim] {result.equity_curve[0][0]} to {result.equity_curve[-1][0]} "
+        f"({len(result.equity_curve) - 1} return observations; {result.period_days} input bars)\n"
+        f"[dim]Strategy price return:[/dim] {result.total_return_pct:+.2f}%\n"
+        f"[dim]Win Rate:[/dim]  {win_rate} ({result.buy_count} buys, {result.sell_count} sells)\n"
         f"[dim]Max Drawdown:[/dim]  {result.max_drawdown_pct:.2f}%\n"
-        f"[dim]Sharpe Ratio:[/dim]  {result.sharpe_ratio:.2f}",
+        f"[dim]Sharpe Ratio (daily, zero risk-free):[/dim]  {sharpe}\n"
+        f"[dim]Buy-and-hold price return:[/dim]  {benchmark}\n"
+        f"[dim]Execution:[/dim] next open (observed bars); fee {fee_rate:.2%}, "
+        f"slippage {slippage_rate:.2%} per fill\n"
+        f"[dim]Close exposure:[/dim] {result.exposure_pct:.1f}%\n"
+        f"[dim]Open position:[/dim] {'marked to final close' if result.open_position else 'no'}\n"
+        f"[dim]Unfilled final signal:[/dim] {result.pending_order or 'none'}\n"
+        "[dim]Dividends and corporate actions are not modeled; this is not the composite strategy.[/dim]",
         title="Backtest Results",
         border_style="blue",
     ))
@@ -639,10 +676,10 @@ def signals(top_gainers: bool = typer.Option(False, "--buy", "-b",
               help="Show stocks with sell signals"),
             symbols: str | None = typer.Option(None, "--symbols", "-S",
               help="Comma-separated symbols to analyze"),
-            period: str = typer.Option("1m", "--period", "-p",
-              help="Time period: 1m, 3m, 6m, 1y"),
+            period: str = typer.Option("1y", "--period", "-p",
+              help="History lookback: 1m, 3m, 6m, 1y"),
 ):
-    """Scan stocks for buy/sell signals."""
+    """Scan stocks by heuristic score; compare matching dates and rule coverage."""
     client = PseEdgeClient(settings)
 
     # Get companies
@@ -656,56 +693,48 @@ def signals(top_gainers: bool = typer.Option(False, "--buy", "-b",
         symbol_set = {s.strip().upper() for s in symbols.split(",")}
         companies = [c for c in companies if c.symbol.upper() in symbol_set]
 
-    console.print(f"[dim]Analyzing {len(companies)} stocks...[/dim]")
-
-    buy_signals = []
-    sell_signals = []
-    neutral_signals = []
-
+    console.print(f"[dim]Analyzing {len(companies)} stocks ({period} lookback)...[/dim]")
+    groups: dict[tuple[date, tuple[str, ...]], list[tuple[str, AnalysisResult]]] = {}
+    skipped: dict[str, list[str]] = {reason: [] for reason in ("stale", "insufficient", "failed")}
     for company in companies:
         try:
-            ohlcv = client.get_price_history(company.cmpy_id, company.symbol, period)
-            if len(ohlcv) < 20:
+            series = client.get_history(company.cmpy_id, company.symbol, period)
+            bars = series.bars
+            if series.cache_status == "stale":
+                skipped["stale"].append(company.symbol)
                 continue
+            if len(bars) < 20:
+                skipped["insufficient"].append(company.symbol)
+                continue
+            indicators = compute_indicators(bars, company.symbol, volume_known=False)
+            analysis = generate_signals(indicators, bars[-1].close)
+            if analysis.composite_signal == "INSUFFICIENT DATA":
+                skipped["insufficient"].append(company.symbol)
+                continue
+            key = bars[-1].date, analysis.signal_coverage
+            groups.setdefault(key, []).append((company.symbol, analysis))
+        except Exception as e:
+            skipped["failed"].append(f"{company.symbol} ({e})")
 
-            indicators = compute_indicators(ohlcv, company.symbol)
-            current_price = ohlcv[-1].close
-            analysis = generate_signals(indicators, current_price)
-
-            if analysis.composite_signal == "BUY":
-                buy_signals.append((company.symbol, analysis))
-            elif analysis.composite_signal == "SELL":
-                sell_signals.append((company.symbol, analysis))
-            else:
-                neutral_signals.append((company.symbol, analysis))
-        except Exception:
-            continue
-
-    # Print results
-    if top_gainers and buy_signals:
-        buy_signals.sort(key=lambda x: x[1].composite_score, reverse=True)
-        _print_signals_table("Buy Signals", buy_signals[:10])
-    elif top_losers and sell_signals:
-        sell_signals.sort(key=lambda x: x[1].composite_score)
-        _print_signals_table("Sell Signals", sell_signals[:10])
-    else:
-        # Show summary
-        console.print()
-        console.print(Panel(
-            f"[green]BUY:[/green]   {len(buy_signals)} stock(s)\n"
-            f"[yellow]HOLD:[/yellow] {len(neutral_signals)} stock(s)\n"
-            f"[red]SELL:[/red]   {len(sell_signals)} stock(s)",
-            title=f"Signal Summary ({len(companies)} analyzed)",
-        ))
-        console.print()
-
-        if buy_signals:
-            buy_signals.sort(key=lambda x: x[1].composite_score, reverse=True)
-            _print_signals_table("Top Buy Signals", buy_signals[:5])
-
-        if sell_signals:
-            sell_signals.sort(key=lambda x: x[1].composite_score)
-            _print_signals_table("Top Sell Signals", sell_signals[:5])
+    console.print(f"{sum(map(len, groups.values()))} analyzed; " + "; ".join(
+        f"{len(names)} {reason}" for reason, names in skipped.items()
+    ))
+    for reason, names in skipped.items():
+        if names:
+            console.print(f"{reason.title()}: {', '.join(names)}", markup=False)
+    console.print("Scores are heuristic, not probabilities. Prior Manila dates only; coverage, "
+                  "price adjustment and volume units are unverified.")
+    for (last, coverage), results in sorted(groups.items(), reverse=True):
+        console.print(f"Coverage group: {last} | {', '.join(coverage)} | {len(results)} analyzed")
+        buys = [entry for entry in results if entry[1].composite_signal == "BUY"]
+        sells = [entry for entry in results if entry[1].composite_signal == "SELL"]
+        console.print(f"{len(buys)} BUY, {len(sells)} SELL, {len(results) - len(buys) - len(sells)} HOLD")
+        if buys and (top_gainers or not top_losers):
+            buys.sort(key=lambda row: row[1].composite_score, reverse=True)
+            _print_signals_table("Buy Signals", buys[:10 if top_gainers else 5])
+        if sells and (top_losers or not top_gainers):
+            sells.sort(key=lambda row: row[1].composite_score)
+            _print_signals_table("Sell Signals", sells[:10 if top_losers else 5])
 
 
 # ── Help / About ───────────────────────────────────────────────────────
@@ -717,7 +746,7 @@ def about():
         Text("Philippine Securities Engine (phse) CLI\n"
              "A modular tool for scanning, analyzing, and charting PSE stocks.\n\n"
              "Data source: PSE Edge (edge.pse.com.ph)\n"
-             "Version: 0.2.0",
+             f"Version: {__version__}",
              style="cyan"),
         title="[bold]phse cli[/bold]",
         border_style="blue",
@@ -772,7 +801,7 @@ def _print_history(ohlcv: list[OHLCV]):
     table.add_column("High", style="green", width=12)
     table.add_column("Low", style="red", width=12)
     table.add_column("Close", style="white", width=12)
-    table.add_column("Volume", style="dim", width=15)
+    table.add_column("Reported volume", style="dim", width=16)
 
     for bar in reversed(ohlcv):  # oldest first
         close_color = "green" if len(ohlcv) > 1 and bar.close >= ohlcv[max(0, ohlcv.index(bar) - 1)].close else "red"
@@ -827,40 +856,28 @@ def _print_analysis(analysis: AnalysisResult, current_price: float, symbol: str)
     console.print()
     console.print(Panel(
         Text(f"{symbol} — Technical Analysis", style="bold white"),
-        title=f"[{color}]{analysis.composite_signal} (confidence: {analysis.composite_confidence:.0%})[/{color}]",
-        subtitle=f"Score: {analysis.composite_score:+.3f}  |  Current: {current_price:.2f}",
+        title=f"[{color}]{analysis.composite_signal}[/{color}]",
+        subtitle=f"Last close: {current_price:.2f}",
     ))
+    console.print(analysis.score_label())
+    console.print(analysis.coverage_summary())
     console.print()
 
     # Indicators table
     ind = analysis.indicators
     table = Table(title="Technical Indicators", show_lines=False)
-    table.add_column("Indicator", style="dim", width=18)
+    table.add_column("Indicator", style="dim")
     table.add_column("Value", style="white", width=14)
-    table.add_column("Signal", width=14)
-
-    if ind.sma_7:
-        table.add_row("SMA 7", f"{ind.sma_7:.2f}", _sma_signal(current_price, ind.sma_7))
-    if ind.sma_20:
-        table.add_row("SMA 20", f"{ind.sma_20:.2f}", _sma_signal(current_price, ind.sma_20))
-    if ind.sma_50:
-        table.add_row("SMA 50", f"{ind.sma_50:.2f}", _sma_signal(current_price, ind.sma_50))
-    if ind.sma_200:
-        table.add_row("SMA 200", f"{ind.sma_200:.2f}", _sma_signal(current_price, ind.sma_200))
-    if ind.ema_12:
-        table.add_row("EMA 12", f"{ind.ema_12:.2f}", _ema_signal(ind.ema_12, ind.ema_26))
-    if ind.rsi_14:
-        table.add_row("RSI 14", f"{ind.rsi_14:.1f}", _rsi_signal(ind.rsi_14))
-    if ind.macd_line is not None:
-        table.add_row("MACD", f"{ind.macd_line:.3f}", _macd_signal(ind.macd_line, ind.macd_signal, ind.macd_hist))
-    if ind.bb_upper:
-        table.add_row("BB Upper", f"{ind.bb_upper:.2f}", _bb_signal(current_price, ind.bb_upper, ind.bb_lower))
-    if ind.bb_lower:
-        table.add_row("BB Lower", f"{ind.bb_lower:.2f}", _bb_signal(current_price, ind.bb_upper, ind.bb_lower))
-    if ind.atr_14:
-        table.add_row("ATR 14", f"{ind.atr_14:.2f}", "—")
-    if ind.vwap:
-        table.add_row("VWAP", f"{ind.vwap:.2f}", "—")
+    for label, value, decimals in (
+        ("SMA 7", ind.sma_7, 2), ("SMA 20", ind.sma_20, 2),
+        ("SMA 50", ind.sma_50, 2), ("SMA 200", ind.sma_200, 2),
+        ("EMA 12", ind.ema_12, 2), ("EMA 26", ind.ema_26, 2),
+        ("RSI 14", ind.rsi_14, 1), ("MACD", ind.macd_line, 3),
+        ("BB Upper", ind.bb_upper, 2), ("BB Lower", ind.bb_lower, 2),
+        ("ATR 14", ind.atr_14, 2), ("Period-weighted typical price", ind.vwap, 2),
+    ):
+        if value is not None:
+            table.add_row(label, f"{value:.{decimals}f}")
 
     console.print(table)
     console.print()
@@ -870,69 +887,21 @@ def _print_analysis(analysis: AnalysisResult, current_price: float, symbol: str)
         table2 = Table(title="Signal Details", show_lines=False)
         table2.add_column("Signal", style="dim", width=14)
         table2.add_column("Direction", width=10)
-        table2.add_column("Strength", width=10)
+        table2.add_column("Weight", width=10)
         table2.add_column("Reason", style="white")
         for s in analysis.signals:
             dir_color = {"BUY": "green", "SELL": "red", "NEUTRAL": "yellow"}.get(s.direction, "white")
             table2.add_row(
                 s.name,
                 f"[{dir_color}]{s.direction}[/{dir_color}]",
-                f"{s.strength:.0%}",
+                f"{s.strength:.1f}",
                 s.reason,
             )
         console.print(table2)
         console.print()
 
-    # Support/Resistance
-    if analysis.support_level and analysis.resistance_level:
-        console.print(f"[dim]Support:[/dim]  {analysis.support_level:.2f}  [dim]Resistance:[/dim]  {analysis.resistance_level:.2f}")
-
-
-def _sma_signal(price: float, sma: float) -> str:
-    """Return colored SMA signal."""
-    if price > sma:
-        return "[green]BULLISH[/green]"
-    return "[red]BEARISH[/red]"
-
-
-def _ema_signal(ema12: float, ema26: float | None) -> str:
-    """Return colored EMA signal."""
-    if ema26 is None:
-        return "—"
-    if ema12 > ema26:
-        return "[green]BULLISH[/green]"
-    return "[red]BEARISH[/red]"
-
-
-def _rsi_signal(rsi: float) -> str:
-    """Return colored RSI signal."""
-    if rsi < 30:
-        return "[green]OVERSOLD[/green]"
-    elif rsi < 45:
-        return "[green]APPROACHING OS[/green]"
-    elif rsi > 70:
-        return "[red]OVERBOUGHT[/red]"
-    elif rsi > 55:
-        return "[green]APPROACHING OB[/green]"
-    return "[yellow]NEUTRAL[/yellow]"
-
-
-def _macd_signal(macd: float, signal: float | None, hist: float | None) -> str:
-    """Return colored MACD signal."""
-    if signal is not None:
-        if macd > signal:
-            return "[green]BULLISH[/green]"
-        return "[red]BEARISH[/red]"
-    return "—"
-
-
-def _bb_signal(price: float, upper: float | None, lower: float | None) -> str:
-    """Return colored Bollinger Band signal."""
-    if lower and price <= lower:
-        return "[green]NEAR LOWER[/green]"
-    if upper and price >= upper:
-        return "[red]NEAR UPPER[/red]"
-    return "[yellow]MIDDLE[/yellow]"
+    if analysis.support_level is not None and analysis.resistance_level is not None:
+        console.print(f"20-bar range low: {analysis.support_level:.2f} | high: {analysis.resistance_level:.2f}")
 
 
 def _print_signals_table(title: str, signals: list[tuple[str, AnalysisResult]]):
@@ -941,18 +910,18 @@ def _print_signals_table(title: str, signals: list[tuple[str, AnalysisResult]]):
     table.add_column("Symbol", style="cyan", width=10)
     table.add_column("Signal", width=10)
     table.add_column("Score", width=10)
-    table.add_column("Confidence", width=12)
     table.add_column("Key Reason", style="white")
 
     for symbol, analysis in signals:
         dir_color = {"BUY": "green", "SELL": "red", "HOLD": "yellow"}.get(analysis.composite_signal, "white")
-        key_reason = analysis.signals[0].reason if analysis.signals else "—"
+        strongest = max((s for s in analysis.signals if s.direction == analysis.composite_signal),
+                        key=lambda s: s.strength, default=None)
+        key_reason = strongest.reason if strongest else "—"
         table.add_row(
             symbol,
             f"[{dir_color}]{analysis.composite_signal}[/{dir_color}]",
             f"{analysis.composite_score:+.3f}",
-            f"{analysis.composite_confidence:.0%}",
-            key_reason[:40],
+            key_reason,
         )
 
     console.print(table)
