@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
 
+from .. import __version__
 from ..config import Settings, get_settings
+from .cache import Cache
 from .exceptions import PseHttpError
-from .models import OHLCV, Company, Quote
+from .models import OHLCV, Company, HistoryResult, Quote
 
 
 @dataclass
@@ -39,7 +43,7 @@ class PseEdgeClient:
             timeout=self.settings.request_timeout,
             follow_redirects=True,
             headers={
-                "User-Agent": "phse-cli/0.2.0 (CLI; +https://github.com/phse-cli)",
+                "User-Agent": f"phse-cli/{__version__} (CLI; +https://github.com/phse-cli)",
                 "Accept": "text/html,application/xhtml+xml,application/json,*/*",
             },
         )
@@ -353,78 +357,102 @@ class PseEdgeClient:
 
     def get_price_history(self, cmpy_id: int, symbol: str = "",
                           period: str = "1m", force: bool = False) -> list[OHLCV]:
-        """Fetch historical price data for a company.
+        """Return prior-date bars without stale fallback (legacy list interface)."""
+        return self.get_history(cmpy_id, symbol, period, force=force, allow_stale=False).bars
 
-        Args:
-            cmpy_id: Company ID from PSE Edge
-            symbol: Stock symbol
-            period: Time period - 1m, 3m, 6m, 1y
-            force: If True, skip cache and fetch fresh data
+    @staticmethod
+    def _history_now() -> datetime:
+        return datetime.now(ZoneInfo("Asia/Manila"))
 
-        Returns:
-            List of OHLCV data points
-        """
-        # If only symbol is provided, resolve to cmpy_id
-        if cmpy_id == 0 and symbol:
-            company = self.resolve_symbol(symbol)
-            if company:
-                cmpy_id = company.cmpy_id
-                symbol = company.symbol
-        elif cmpy_id == 0 and not symbol:
-            return []
+    def get_history(self, cmpy_id: int, symbol: str = "", period: str = "1m", *,
+                    force: bool = False, allow_stale: bool = True) -> HistoryResult:
+        """Return validated prior-Manila-date bars with cache and source metadata."""
+        now = self._history_now()
+        end = now.date() - timedelta(days=1)
+        days = {"1m": 30, "3m": 90, "6m": 180, "1y": 365}.get(period)
+        if days is None:
+            raise ValueError("History period must be 1m, 3m, 6m or 1y")
+        start = end - timedelta(days=days - 1)
+        result = HistoryResult(bars=[], requested_start=start, requested_end=end)
+        if not cmpy_id:
+            company = self.resolve_symbol(symbol) if symbol else None
+            if not company:
+                return result
+            cmpy_id, symbol = company.cmpy_id, company.symbol
 
-        # Map period to date range
-        end_date = datetime.now(UTC).date()
-        periods = {
-            "1m": 30,
-            "3m": 90,
-            "6m": 180,
-            "1y": 365,
-        }
-        days = periods.get(period, 30)
-        start_date = end_date - timedelta(days=max(1, days - 1))
+        key = f"history:v1:{self.base_url}:{cmpy_id}:{symbol.upper()}:{period}"
+        cache = None
+        snapshot = None
+        try:
+            cache = Cache(self.settings)
+            if not force and (raw := cache.get(key)):
+                candidate = HistoryResult.model_validate(raw)
+                if candidate.fetched_at is not None and candidate.fetched_at.tzinfo is not None:
+                    candidate.bars = self._normalize_history(
+                        candidate.bars, candidate.requested_start, candidate.requested_end
+                    )
+                    if candidate.bars:
+                        snapshot = candidate
+        except Exception:
+            pass  # Corrupt or unavailable cache cannot authorize reuse.
 
-        # Try cached data first (skip if force=True)
-        if not force:
-            try:
-                from .cache import Cache
-                cache = Cache(self.settings)
-                cached = cache.get_ohlcv(
-                    symbol or str(cmpy_id),
-                    start_date.strftime("%Y-%m-%d"),
-                    end_date.strftime("%Y-%m-%d"),
-                )
-                if cached:
-                    return [OHLCV(**bar) for bar in cached]
-            except Exception:
-                pass
+        stale = None
+        if snapshot is not None:
+            age = (now - snapshot.fetched_at).total_seconds()
+            if (snapshot.requested_start, snapshot.requested_end) == (start, end) and (
+                0 <= age < self.settings.cache_ttl_eod_seconds
+            ):
+                snapshot.cache_status = "cached"
+                return snapshot
+            overlap = self._normalize_history(snapshot.bars, start, end)
+            if allow_stale and age >= 0 and overlap:
+                stale = result.model_copy(update={
+                    "bars": overlap, "cache_status": "stale", "fetched_at": snapshot.fetched_at,
+                    "source": snapshot.source,
+                })
 
         self._throttle()
-
-        # Fetch from PSE Edge chart endpoint
-        # The chart endpoint is typically: /companyPage/chart.do or similar
-        # Try the stockData page which includes chart data
-        resp = self._get(f"/companyPage/stockData.do?cmpy_id={cmpy_id}")
-        soup = BeautifulSoup(resp.text, "lxml")
-
-        # Look for chart data in the page (usually in a JSON script tag or table)
-        ohlcv_data = self._parse_chart_data(soup, start_date, end_date)
-
-        if not ohlcv_data:
-            # Try AJAX chart endpoint
-            ohlcv_data = self._fetch_chart_ajax(cmpy_id, start_date, end_date)
-
-        # Cache the data
-        if ohlcv_data:
+        try:
+            resp = self._get(f"/companyPage/stockData.do?cmpy_id={cmpy_id}")
+            bars = self._parse_chart_data(BeautifulSoup(resp.text, "lxml"), start, end)
+            source = "PSE Edge chart page"
+            if not bars:
+                bars = self._fetch_chart_ajax(cmpy_id, start, end)
+                source = "PSE Edge chart AJAX"
+        except PseHttpError:
+            if stale is not None:
+                return stale
+            raise
+        result.bars = self._normalize_history(bars, start, end)
+        if not result.bars:
+            return stale if stale is not None else result
+        result.source = source
+        result.cache_status = "live"
+        result.fetched_at = self._history_now()
+        if cache is not None:
             try:
-                from .cache import Cache
-                cache = Cache(self.settings)
-                cache.set_ohlcv(symbol or str(cmpy_id),
-                                [bar.model_dump() for bar in ohlcv_data])
+                cache.set(key, result.model_dump(mode="json"))
+                cache.set_ohlcv(symbol or str(cmpy_id), [bar.model_dump(mode="json") for bar in result.bars])
             except Exception:
                 pass
+        return result
 
-        return ohlcv_data
+    @staticmethod
+    def _normalize_history(bars: list[OHLCV], start: date, end: date) -> list[OHLCV]:
+        by_date: dict[date, OHLCV] = {}
+        for bar in bars:
+            if not start <= bar.date <= end:
+                continue
+            prices = (bar.open, bar.high, bar.low, bar.close)
+            if (not all(math.isfinite(p) and p > 0 for p in prices)
+                    or bar.low > min(bar.open, bar.close)
+                    or bar.high < max(bar.open, bar.close)
+                    or bar.volume < 0):
+                raise ValueError(f"Invalid OHLCV bar for {bar.date}")
+            if bar.date in by_date and by_date[bar.date] != bar:
+                raise ValueError(f"Conflicting duplicate OHLCV bars for {bar.date}")
+            by_date[bar.date] = bar
+        return [by_date[day] for day in sorted(by_date)]
 
     def _parse_chart_data(self, soup: BeautifulSoup,
                           start_date, end_date) -> list[OHLCV]:
@@ -453,8 +481,10 @@ class PseEdgeClient:
                                             close=float(point[4]),
                                             volume=int(point[5]) if len(point) > 5 else 0,
                                         ))
-                                except (ValueError, IndexError):
-                                    continue
+                                except (ValueError, TypeError, IndexError) as e:
+                                    raise ValueError("Malformed history chart row") from e
+                            else:
+                                raise ValueError("Malformed history chart row")
                 except json.JSONDecodeError:
                     pass
 
@@ -478,8 +508,10 @@ class PseEdgeClient:
                                     volume=int(cells[5].get_text(strip=True).replace(",", ""))
                                     if len(cells) > 5 else 0,
                                 ))
-                        except (ValueError, IndexError):
-                            continue
+                        except (ValueError, TypeError, IndexError) as e:
+                            raise ValueError("Malformed history table row") from e
+                    elif cells:
+                        raise ValueError("Malformed history table row")
 
         return ohlcv
 
@@ -488,18 +520,10 @@ class PseEdgeClient:
         ohlcv = []
 
         # Get security_id from the stockData page
-        security_id = None
-        try:
-            resp = self._get(f"/companyPage/stockData.do?cmpy_id={cmpy_id}")
-            soup = BeautifulSoup(resp.text, "lxml")
-            sel = soup.find("select", attrs={"name": "security_id"})
-            if sel:
-                opt = sel.find("option", attrs={"selected": True})
-                if opt:
-                    security_id = opt.get("value")
-        except Exception:
-            pass
-
+        resp = self._get(f"/companyPage/stockData.do?cmpy_id={cmpy_id}")
+        soup = BeautifulSoup(resp.text, "lxml")
+        option = soup.select_one('select[name="security_id"] option[selected]')
+        security_id = option.get("value") if option else None
         if not security_id:
             return []
 
@@ -516,22 +540,21 @@ class PseEdgeClient:
             return []
 
         data = resp.json()
-        chart_data = data.get("chartData", [])
+        chart_data = data.get("chartData") if isinstance(data, dict) else None
+        if not isinstance(chart_data, list):
+            raise TypeError("Malformed history AJAX payload")
 
         for point in chart_data:
             try:
-                date_str = point.get("CHART_DATE", "")
-                trade_date = datetime.strptime(date_str, "%b %d, %Y %H:%M:%S").date()
-                ohlcv.append(OHLCV(
-                    date=trade_date,
-                    open=float(point.get("OPEN", 0)),
-                    high=float(point.get("HIGH", 0)),
-                    low=float(point.get("LOW", 0)),
-                    close=float(point.get("CLOSE", 0)),
-                    volume=int(point.get("VALUE", 0)),
-                ))
-            except (ValueError, KeyError, TypeError):
-                continue
+                trade_date = datetime.strptime(point["CHART_DATE"], "%b %d, %Y %H:%M:%S").date()
+                if start_date <= trade_date <= end_date:
+                    ohlcv.append(OHLCV(
+                        date=trade_date, open=float(point["OPEN"]), high=float(point["HIGH"]),
+                        low=float(point["LOW"]), close=float(point["CLOSE"]),
+                        volume=point["VALUE"],
+                    ))
+            except (ValueError, KeyError, TypeError) as e:
+                raise ValueError("Malformed history AJAX row") from e
 
         return ohlcv
 

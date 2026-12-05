@@ -112,7 +112,8 @@ class Cache:
     def get_ohlcv(self, symbol: str, start_date: str | None = None,
                   end_date: str | None = None) -> list[dict]:
         """Get cached OHLCV data, optionally filtered by date range."""
-        query = "SELECT data FROM ohlcv WHERE symbol=? AND trade_date >= ? AND trade_date <= ?"
+        query = ("SELECT data FROM ohlcv WHERE symbol=? AND trade_date >= ? AND trade_date <= ? "
+                 "ORDER BY trade_date ASC")
         params = [symbol.upper(), start_date or "0000-01-01", end_date or "9999-12-31"]
 
         with self._connect() as conn:
