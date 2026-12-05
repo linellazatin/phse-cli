@@ -12,6 +12,7 @@
 - **`phse backtest`**: Simulates fills at the next observed open after an SMA crossover. Return, drawdown, and Sharpe use marked-to-market equity. The final open position is not counted as a sell, and insufficient history no longer reports zero return.
 - **Historical OHLCV**: Sorts bars by date and rejects invalid values or conflicting duplicate dates before caching.
 - **`phse analyze`**: Counts MACD once. Neutral rules contribute zero to the score, and fewer than two available rule families yields insufficient data. Zero total volume no longer produces NaN.
+- **`phse-bootstrap`**: The console script resolves from installed wheels. Bootstrap logic moved to `phse.bootstrap`; the old entry point targeted `scripts.bootstrap_data`, which the wheel does not package.
 
 ### Changed
 

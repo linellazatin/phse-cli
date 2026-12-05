@@ -48,7 +48,7 @@ jobs:
       - name: Install package
         run: python -m pip install -e ".[dev,chart]"
       - name: Import check
-        run: python -c "import phse; import phse.cli; import phse.data; import phse.analysis; import phse.scan; import phse.chart; import phse.watchlist; import phse.recap; import phse.fundamentals; import phse.dividends; import phse.why"
+        run: python -c "import phse; import phse.cli; import phse.data; import phse.analysis; import phse.scan; import phse.chart; import phse.watchlist; import phse.recap; import phse.fundamentals; import phse.dividends; import phse.why; import phse.bootstrap"
       - name: Run tests
         run: pytest -v
       - name: Build and validate distributions

@@ -217,6 +217,7 @@ phse-cli/
 ├── phse/
 │   ├── cli.py              # Typer CLI with all commands
 │   ├── config.py           # Settings (cache dir, throttle, etc.)
+│   ├── bootstrap.py        # Historical data bootstrap (phse-bootstrap CLI)
 │   ├── analysis/
 │   │   ├── __init__.py     # Package exports
 │   │   ├── models.py       # IndicatorResult, Signal, AnalysisResult
@@ -258,7 +259,7 @@ phse-cli/
 │   ├── test_analysis.py    # Indicator, signal, backtest tests
 │   └── test_chart.py       # Chart rendering tests
 ├── scripts/
-│   └── bootstrap_data.py   # Historical data bootstrap
+│   └── bootstrap_data.py   # Shim to phse.bootstrap (not packaged)
 ├── pyproject.toml
 └── README.md
 ```

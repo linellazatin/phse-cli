@@ -33,7 +33,7 @@ chart = [
 
 [project.scripts]
 phse = "phse.cli:app"
-phse-bootstrap = "scripts.bootstrap_data:bootstrap"
+phse-bootstrap = "phse.bootstrap:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["phse"]
