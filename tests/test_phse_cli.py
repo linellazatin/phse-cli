@@ -317,5 +317,9 @@ class TestConsoleScriptTargets:
     def test_bootstrap_cli_surface(self):
         result = CliRunner().invoke(bootstrap_app, ["--help"])
         assert result.exit_code == 0
-        assert "--all" in result.output
-        assert "--period" in result.output
+        # Rich help may render option names with inline ANSI codes (seen on
+        # CI with typer 0.29 / rich 15), splitting literals like "--all";
+        # compare against the stripped text.
+        plain = strip_ansi(result.output)
+        assert "--all" in plain
+        assert "--period" in plain
