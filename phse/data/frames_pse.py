@@ -16,6 +16,7 @@ from urllib.parse import urljoin
 import httpx
 from bs4 import BeautifulSoup
 
+from .. import __version__
 from ..config import Settings, get_settings
 from .exceptions import PseHttpError, PseScrapeError
 from .models import Company, Quote
@@ -35,7 +36,7 @@ class FramesPseClient:
             timeout=self.settings.request_timeout,
             follow_redirects=True,
             headers={
-                "User-Agent": "phse-cli/0.2.0 (CLI; +https://github.com/phse-cli)",
+                "User-Agent": f"phse-cli/{__version__} (CLI; +https://github.com/phse-cli)",
             },
         )
 
