@@ -1,15 +1,15 @@
 # Philippine Securities Engine (phse)
 
-CLI-first, modular tool for monitoring, analyzing, and generating trading recommendations for the Philippine Stock Exchange (PSE). Terminal-native output with rich formatting, SQLite caching, and interactive charts.
+CLI-first tool for monitoring and analyzing Philippine Stock Exchange (PSE) stocks. It provides heuristic signals for trade research, SQLite caching, and interactive charts.
 
 ## Features
 
 - **Live quotes** — Real-time price, volume, change with EOD-frozen SQLite caching
 - **Historical data** — OHLCV history (1m/3m/6m/1y) with multi-period support
-- **Technical analysis** — 7 indicators (SMA, EMA, RSI, MACD, Bollinger, ATR, VWAP) with composite scoring
-- **Signal engine** — BUY/HOLD/SELL signals from SMA/EMA crossovers, RSI thresholds, Bollinger breaks, MACD histogram
+- **Technical analysis** — SMA, EMA, RSI, MACD, Bollinger bands and ATR, with a period-weighted price only when volume units are known
+- **Signal engine** — Heuristic BUY/HOLD/SELL labels from SMA/EMA alignment, RSI thresholds, Bollinger bands and MACD
 - **Backtesting** — SMA crossover strategy with total return, win rate, max drawdown, Sharpe ratio
-- **Interactive charts** — TradingView-style candlestick charts with volume + indicator overlays
+- **Interactive charts** — TradingView-style candlesticks with optional indicator overlays
 - **Market scan** — Filter by sector, price range, volume; sort by change/volume/price; fast `--bulk` mode (1 HTTP call vs 368)
 - **Watchlist** — Add/remove/list/clear symbols with JSON storage
 - **Price alerts** — Set above/below thresholds, check triggers, reset alerts
@@ -109,19 +109,24 @@ phse chart FGEN --no-indicators
 | `phse history <SYMBOL> [-p 1m\|3m\|6m\|1y]` | Show historical OHLCV data |
 | `phse-bootstrap [SYMBOLS...] [--all]` | Bootstrap historical data for symbols |
 
+- Daily history excludes today's Manila bar and shows requested and observed dates. Invalid or conflicting rows are rejected. Session coverage and price adjustments are unverified.
+- The cache reuses exact-range responses for up to 24 hours by default. If a fetch fails or returns no bars, an overlapping snapshot from the same lookback may be shown as stale. Stale bars cannot generate signals; `history --latest` skips the cache.
+- Historical volume units are unknown, so the CLI omits volume-weighted indicators and chart volume.
+
 ### Analysis
 
 | Command | Description |
 |---------|-------------|
-| `phse analyze <SYMBOL> [-p 1y]` | Full technical analysis with indicators, signals, support/resistance |
-| `phse signals [-b/--buy] [-s/--sell] [-S symbols] [-p 1m\|3m\|6m\|1y]` | Market-wide signal scan with BUY/SELL/HOLD filtering |
-| `phse backtest <SYMBOL> [-p 1y] [-s 7] [-l 20]` | SMA crossover backtest with P&L stats |
+| `phse analyze <SYMBOL> [-p 1y]` | Technical indicators, heuristic signals, and 20-bar price range |
+| `phse why <SYMBOL> [-p 1y]` | Actual contributing factors and indicator availability |
+| `phse signals [-b/--buy] [-s/--sell] [-S symbols] [-p 1m\|3m\|6m\|1y]` | Heuristic scan grouped by last bar and rule coverage; default lookback 1y |
+| `phse backtest <SYMBOL> [-p 1y] [-s 7] [-l 20] [--fee-rate 0] [--slippage-rate 0]` | SMA crossover backtest, equity-based metrics and a price benchmark |
 
 ### Charts
 
 | Command | Description |
 |---------|-------------|
-| `phse chart <SYMBOL> [-p 1y] [--indicators/--no-indicators] [--block/--no-block]` | Interactive candlestick chart with volume + indicator overlays |
+| `phse chart <SYMBOL> [-p 1y] [--indicators/--no-indicators] [--block/--no-block]` | Interactive candlestick chart with optional indicator overlays |
 
 ### Watchlist & Alerts
 
@@ -184,16 +189,16 @@ phse scan --bulk --symbols GCASH,FGEN,DMC  # Fast per-symbol lookup
 | MACD | 12, 26, 9 | Moving Average Convergence Divergence |
 | Bollinger Bands | 20, 2 | Price volatility bands |
 | ATR | 14 | Average True Range (volatility) |
-| VWAP | — | Volume Weighted Average Price |
+| Period-weighted typical price | Selected lookback | Daily `(high + low + close) / 3` weighted by share volume; not intraday VWAP. Unavailable when volume units are unknown. |
 
 ### Signal Engine
 
-- **SMA Crossovers**: Golden cross (SMA 7 > 20), Death cross (SMA 50 < 200)
-- **EMA Crossover**: EMA 12 vs EMA 26
+- **SMA alignment**: Price and SMA 7/20 or SMA 50/200 alignment
+- **EMA alignment**: EMA 12 vs EMA 26
 - **RSI**: >70 overbought, <30 oversold
 - **Bollinger**: Price above upper (sell), below lower (buy)
-- **MACD**: Histogram direction and signal line crossover
-- **Composite Score**: Weighted aggregation → BUY/HOLD/SELL with confidence %
+- **MACD**: MACD line relative to its signal line, counted once
+- **Composite Score**: Net signed rule weights divided by the available rule families, including neutral families. BUY and SELL use thresholds of +0.30 and -0.30; scores in between are HOLD. Fewer than two families means insufficient data. Scores are not probabilities. `analyze` and `why` show available rules and missing indicators. `signals` only ranks within groups sharing the last-bar date and rule coverage; it lists skipped and failed symbols. The legacy Python `composite_confidence` field remains for compatibility but is not a probability.
 
 ### Backtesting
 
@@ -201,7 +206,9 @@ phse scan --bulk --symbols GCASH,FGEN,DMC  # Fast per-symbol lookup
 phse backtest DMC --period 1y --short 7 --long 20
 ```
 
-Outputs: total return, win rate, max drawdown, Sharpe ratio.
+- The SMA strategy starts in cash and fills crossovers at the next observed open. Final-bar signals stay unfilled. Buy-and-hold enters at the first eligible open; both mark open positions to the final close.
+- Reports return, drawdown, exposure, and Sharpe (252 sessions per year, zero risk-free rate). Fewer than `long SMA + 10` bars means insufficient data.
+- `--fee-rate` and `--slippage-rate` default to zero and apply per fill (`--fee-rate 0.001` is 0.1%). The model assumes fractional shares and does not model dividends, corporate actions, or failed fills. It tests SMA crossovers only.
 
 ## Architecture
 
@@ -271,17 +278,11 @@ Secondary: [frames.pse.com.ph](https://frames.pse.com.ph) via JSON parsing
 
 Unified client merges both: frames price + pse_edge OHLC/market cap/P/E.
 
-No API key required. Prices are EOD-frozen in SQLite cache; metadata refreshes daily.
+No API key required. Historical prices come from PSE Edge; Frames does not provide history.
 
 ## Caching
 
-SQLite cache at `~/.phse-cli/cache.db`:
-
-| Table | Refresh Policy |
-|-------|---------------|
-| `companies` | Daily |
-| `quotes` | EOD-frozen |
-| `ohlcv` | EOD-frozen |
+The default SQLite cache is `~/.phse-cli/cache/phse.db`. Quotes use a separate date-keyed cache. History is reused from validated snapshots in `metadata`, keyed by provider, security and lookback; legacy `ohlcv` rows are not used to infer freshness or coverage.
 
 ## Tech Stack
 
@@ -297,9 +298,8 @@ SQLite cache at `~/.phse-cli/cache.db`:
 ## Tests
 
 ```bash
-pytest tests/ -v          # All tests
-pytest tests/test_analysis.py -v   # Analysis module
-pytest tests/test_chart.py -v      # Chart module
+python -m pytest -q  # Includes live PSE checks
+python -m pytest -q -k 'not real_data and not TestFramesPseClient and not TestUnifiedPseClient and (not TestPseEdgeClient or test_parse)'  # Offline regression suite
 ```
 
 ## CLI Reference
