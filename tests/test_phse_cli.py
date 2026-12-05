@@ -4,12 +4,14 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from bs4 import BeautifulSoup
+from pydantic import ValidationError
 
-from phse.config import get_settings
+from phse.config import Settings, get_settings
 from phse.data.frames_pse import FramesPseClient
 from phse.data.models import OHLCV, Company, Quote
 from phse.data.pse_edge import PseEdgeClient
 from phse.data.unified import UnifiedPseClient
+from phse.render import safe_text, strip_ansi
 
 
 class TestSettings:
@@ -247,3 +249,39 @@ class TestUnifiedPseClient:
         assert all(h.low > 0 for h in history)
         assert all(h.close > 0 for h in history)
         assert all(h.volume >= 0 for h in history)
+
+
+class TestBaseUrlValidation:
+    """The PSE endpoint must be HTTPS; only loopback HTTP is allowed."""
+
+    def test_https_accepted(self):
+        settings = Settings(pse_base_url="https://edge.pse.com.ph")
+        assert settings.pse_base_url == "https://edge.pse.com.ph"
+
+    def test_http_loopback_accepted(self):
+        settings = Settings(pse_base_url="http://localhost:8000")
+        assert settings.pse_base_url == "http://localhost:8000"
+
+    def test_http_remote_rejected(self):
+        with pytest.raises(ValidationError):
+            Settings(pse_base_url="http://edge.pse.com.ph")
+
+    def test_missing_scheme_rejected(self):
+        with pytest.raises(ValidationError):
+            Settings(pse_base_url="edge.pse.com.ph")
+
+
+class TestRenderSanitization:
+    """Remote strings must not inject terminal control codes or rich markup."""
+
+    def test_strip_ansi_csi(self):
+        assert strip_ansi("a\x1b[31mb\x1b[0mc") == "abc"
+
+    def test_strip_ansi_osc8_hyperlink(self):
+        assert strip_ansi("x\x1b]8;;http://evil.example\x07link\x1b]8;;\x07y") == "xlinky"
+
+    def test_safe_text_escapes_markup(self):
+        assert safe_text("[bold]hi[/bold]") == "\\[bold]hi\\[/bold]"
+
+    def test_safe_text_strips_ansi_and_escapes(self):
+        assert safe_text("\x1b[31m[red]\x1b[0m") == "\\[red]"

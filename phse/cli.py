@@ -20,6 +20,7 @@ from .data.pse_edge import PseEdgeClient
 from .dividends import dividend_add, dividend_list, dividend_remove, dividend_upcoming
 from .fundamentals import company_fundamentals
 from .recap import market_recap
+from .render import safe_text, strip_ansi
 from .watchlist import (
     alert_add,
     alert_check,
@@ -134,7 +135,7 @@ def list(force: bool = typer.Option(False, "--force", "-f",
 
     for c in sorted(companies, key=lambda x: x.symbol):
         listed = c.listing_date.strftime("%b %Y") if c.listing_date else "—"
-        table.add_row(c.symbol, c.name, c.sector or "—", listed)
+        table.add_row(safe_text(c.symbol), safe_text(c.name), safe_text(c.sector or "—"), listed)
 
     console.print(table)
 
@@ -721,7 +722,7 @@ def signals(top_gainers: bool = typer.Option(False, "--buy", "-b",
     ))
     for reason, names in skipped.items():
         if names:
-            console.print(f"{reason.title()}: {', '.join(names)}", markup=False)
+            console.print(strip_ansi(f"{reason.title()}: {', '.join(names)}"), markup=False)
     console.print("Scores are heuristic, not probabilities. Prior Manila dates only; coverage, "
                   "price adjustment and volume units are unverified.")
     for (last, coverage), results in sorted(groups.items(), reverse=True):
@@ -763,7 +764,7 @@ def _print_quote(quote: Quote):
 
     console.print()
     console.print(Panel(
-        Text(f"{quote.symbol} — {quote.company_name}", style="bold white"),
+        Text(f"{strip_ansi(quote.symbol)} — {strip_ansi(quote.company_name)}", style="bold white"),
         title=f"[{color}]{arrow} {quote.last_price or 'N/A'}[/{color}]",
         subtitle=f"Change: {quote.change:+.2f} ({quote.percent_change:+.2f}%)",
     ))
@@ -834,14 +835,14 @@ def _print_scan_results(results: list[ScanResult], title: str):
         change_str = f"{r.percent_change:+.2f}%" if r.percent_change is not None else "—"
         change_style = "green" if (r.percent_change or 0) > 0 else "red" if (r.percent_change or 0) < 0 else "yellow"
         table.add_row(
-            r.symbol,
-            r.company_name[:28],
+            safe_text(r.symbol),
+            safe_text(r.company_name[:28]),
             f"{r.last_price:,.2f}" if r.last_price else "N/A",
             f"[{change_style}]{change_str}[/{change_style}]",
             f"{r.volume:,}" if r.volume else "N/A",
             f"₱{r.value:,.0f}" if r.value else "N/A",
             f"{r.market_cap:,.0f}" if r.market_cap else "N/A",
-            r.sector or "—",
+            safe_text(r.sector or "—"),
         )
 
     console.print(table)
@@ -918,7 +919,7 @@ def _print_signals_table(title: str, signals: list[tuple[str, AnalysisResult]]):
                         key=lambda s: s.strength, default=None)
         key_reason = strongest.reason if strongest else "—"
         table.add_row(
-            symbol,
+            safe_text(symbol),
             f"[{dir_color}]{analysis.composite_signal}[/{dir_color}]",
             f"{analysis.composite_score:+.3f}",
             key_reason,

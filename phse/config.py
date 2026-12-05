@@ -2,8 +2,9 @@
 
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class Settings(BaseModel, frozen=True):
@@ -27,6 +28,17 @@ class Settings(BaseModel, frozen=True):
     market_open_minute: int = 30
     market_close_hour: int = 15
     market_close_minute: int = 0
+
+    @field_validator("pse_base_url")
+    @classmethod
+    def _validate_pse_base_url(cls, value: str) -> str:
+        """Require HTTPS for the PSE endpoint; loopback HTTP is allowed for local dev."""
+        parsed = urlparse(value)
+        if parsed.scheme == "https" and parsed.hostname:
+            return value
+        if parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1"):
+            return value
+        raise ValueError("pse_base_url must use https (http only for loopback hosts)")
 
     @property
     def db_path(self) -> Path:
